@@ -2054,15 +2054,15 @@ if __name__ == "__main__":
 
     marked_controls = ttk.Frame(root)
     marked_controls.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=5)
-    ttk.Button(marked_controls, text="All marked HV up",
+    ttk.Button(marked_controls, text="All HV up",
                command=lambda: ramp_marked_sensors("RampUp")).pack(side=tk.LEFT, padx=4)
-    ttk.Button(marked_controls, text="All marked HV down",
+    ttk.Button(marked_controls, text="All HV down",
                command=lambda: ramp_marked_sensors("RampDown")).pack(side=tk.LEFT, padx=4)
-    ttk.Button(marked_controls, text="All marked HV stop",
+    ttk.Button(marked_controls, text="All HV stop",
                command=stop_marked_ramps).pack(side=tk.LEFT, padx=4)
 
     for action, enabled, padding in (("ON", True, (20, 4)), ("OFF", False, 4)):
-        button = ttk.Button(marked_controls, text=f"All marked LV {action}",
+        button = ttk.Button(marked_controls, text=f"All LV {action}",
                             command=lambda value=enabled: switch_marked_lv(value))
         button.pack(side=tk.LEFT, padx=padding)
         marked_lv_buttons.append(button)
