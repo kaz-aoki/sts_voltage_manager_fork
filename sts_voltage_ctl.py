@@ -74,7 +74,7 @@ def main():
     parser = argparse.ArgumentParser(description="Preview by default. --apply executes without Yes/No on updated GUI.")
     parser.add_argument("-w", "--window", choices=["full", "1", "2"], default="full")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("command", nargs="+", help="status | checks check/load | checks save FILE | hv up/down/stop all | hv on/off MODULE | lv on/off all or MODULE P/N/PN")
+    parser.add_argument("command", nargs="+", help="status | plot close all/MODULE | checks check/load | checks save FILE | hv up/down/stop all | hv on/off MODULE | lv on/off all or MODULE P/N/PN")
     args = parser.parse_args()
     words = ["apply" if args.apply else "preview"] + args.command
     try:

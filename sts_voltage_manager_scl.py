@@ -14,6 +14,7 @@ import sys
 import tkinter as tk
 from tkinter import simpledialog, messagebox, filedialog
 import checkbox_csv
+import voltage_cache as cache
 from tkinter import font
 import tkinter.ttk as ttk
 
@@ -74,7 +75,7 @@ gbt_sensors = []
 rp_sensors = []
 
 
-object_list = ['outputVoltage','outputSwitch','outputUserConfig','outputMeasurementSenseVoltage','outputMeasurementCurrent', 'outputSupervisionMaxTerminalVoltage','outputMeasurementTerminalVoltage']
+object_list = ['outputVoltage','outputSwitch','outputUserConfig','outputMeasurementSenseVoltage','outputMeasurementCurrent', 'outputSupervisionMaxTerminalVoltage','outputMeasurementTerminalVoltage', cache.STATUS]
 
 all_snmp_walk_status = {}
 
@@ -82,7 +83,7 @@ for obj in object_list:
     all_snmp_walk_status[obj]={}
 
 snmp_data_lock = threading.Lock()
-changed_keys = set()
+display_sample = None
 snmp_thread_running = True
 
 text_widget_map ={}     # key=(oid, ch_number) -> [("sensor", label, row, sens_name), ("device", label, ch_name)]
@@ -246,84 +247,30 @@ def snmp_hvset(voltage, ch_number):
         write_snmp_value(oid, ch_number, kind, value)
 
 
-def snmp_walk_all():
-    for obj in object_list:
-        result_command = subprocess.run('snmpwalk -Op 10.8 -v 2c -m +WIENER-CRATE-MIB -c guru ' + ip + ' ' + obj ,shell=True, stdout = subprocess.PIPE)
-        result = result_command.stdout.decode("utf8")
-        result_strs = result.splitlines()
+sample_info = {}
 
-        for result_of_item in result_strs:
-            term = result_of_item.split()
-            term_ini = term[0].split('.')
-            ch_number = term_ini[-1]
 
-            if obj != 'outputUserConfig' and obj != 'outputSwitch':
-                item_satus = term[-2]
-            elif obj == 'outputSwitch':
-                term_fin = list(term[-1])
-                item_satus = term_fin[-2]
-            else:
-                item_satus = term[-1]
+def accept_sample(sample):
+    global last_sample, sample_time, sample_info
+    with snmp_data_lock:
+        last_sample = sample["data"]
+        sample_time = sample["start"]
+        sample_info = sample
 
-            all_snmp_walk_status[obj][ch_number]= item_satus
-
-    root.after(update_time*1000, snmp_walk_all)
 
 def snmp_walk_all_worker():
-    global changed_keys, snmp_thread_running, sample_time, last_sample
+    import sts_voltage_ctl
+    directory = Path(sts_voltage_ctl.address(control_window)).parent
+    cache.follow(directory, ip, lambda: cache.collect(ip, object_list, number_to_name),
+                 accept_sample, lambda: snmp_thread_running, update_time)
 
-    while snmp_thread_running:
-        started = time.monotonic()
-        local_changed = set()
-        new_status = {obj: {} for obj in object_list}
 
-        for obj in object_list:
-            result_command = subprocess.run(
-                'snmpwalk -Op 10.8 -v 2c -m +WIENER-CRATE-MIB -c guru ' + ip + ' ' + obj,
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
-            result = result_command.stdout.decode("utf8")
-            result_strs = result.splitlines()
-
-            for result_of_item in result_strs:
-                term = result_of_item.split()
-                if not term:
-                    continue
-
-                term_ini = term[0].split('.')
-                ch_number = term_ini[-1]
-
-                if obj != 'outputUserConfig' and obj != 'outputSwitch':
-                    item_status = term[-2]
-                elif obj == 'outputSwitch':
-                    term_fin = list(term[-1])
-                    item_status = term_fin[-2]
-                else:
-                    item_status = term[-1]
-
-                new_status[obj][ch_number] = item_status
-
-        with snmp_data_lock:
-            for obj in object_list:
-                for ch_number, new_value in new_status[obj].items():
-                    old_value = all_snmp_walk_status[obj].get(ch_number)
-                    if old_value != new_value:
-                        all_snmp_walk_status[obj][ch_number] = new_value
-                        local_changed.add((obj, ch_number))
-
-            last_sample = new_status
-            sample_time = started
-            changed_keys |= local_changed
-
-        time.sleep(update_time)
-
-    
 def get_value_use_all(ch_name,oid_name):#strで入れてstrで返す。
     ch_number = str(search_ch_number(ch_name))
     item_status = 0
-    item_status_raw = all_snmp_walk_status.get(oid_name,{}).get(ch_number, '0')
+    item_status_raw = all_snmp_walk_status.get(oid_name, {}).get(ch_number)
+    if item_status_raw is None:
+        return '--'
 
     if oid_name != 'outputSwitch' and oid_name != 'outputUserConfig':
         item_status_raw_float = float(item_status_raw)
@@ -539,10 +486,14 @@ def max_terminal_voltage_window(ch_name):
         messagebox.showerror("Set MaxTV", f"Unknown channel: {ch_name}", parent=root)
         return
 
+    current_limit = get_value_use_all(ch_name, 'outputSupervisionMaxTerminalVoltage')
+    if current_limit == '--':
+        messagebox.showwarning("Set MaxTV", "MaxTV unavailable", parent=root)
+        return
     voltage = simpledialog.askfloat(
         "Set MaxTV",
         f"{ch_name} ({ch_number})\nMax terminal voltage [V]:",
-        initialvalue=float(get_value_use_all(ch_name, 'outputSupervisionMaxTerminalVoltage')),
+        initialvalue=float(current_limit),
         minvalue=0.0,
         parent=root,
     )
@@ -694,37 +645,14 @@ def stop_task(sens_name):
 
         active_ramps[sens_name]()
 
-def snmpwalk_hv_current(ch):
-    result_command = subprocess.run(
-        ['snmpwalk', '-Op', '+0.12', '-v', '2c', '-m', '+WIENER-CRATE-MIB',
-         '-c', 'guru', ip, 'outputMeasurementCurrent.' + ch],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=10,
-    )
-    result_strs = result_command.stdout.decode("utf8")
-    term = result_strs.split()
-    current = term[-2]
-    current_float = float(current)*1000000
-    return current_float
-
-def get_hv_currents(p_HVch_number, n_HVch_number):
-    current_p = snmpwalk_hv_current(p_HVch_number)
-    current_n = snmpwalk_hv_current(n_HVch_number)
-    return current_p, current_n
-
-def read_graph_currents(p_channel, n_channel, results, stopped):
-    # Worker thread: never access Tk or Matplotlib objects here.
-    try:
-        if stopped.is_set():
-            return
-        current_p = snmpwalk_hv_current(p_channel)
-        if stopped.is_set():
-            return
-        current_n = snmpwalk_hv_current(n_channel)
-        result = ((current_p, current_n), None)
-    except Exception as exc:
-        result = (None, str(exc))
-    if not stopped.is_set():
-        results.put_nowait(result)
+def graph_currents(p, n):
+    with snmp_data_lock:
+        if not cache.fresh(sample_time):
+            return None
+        values = last_sample.get(cache.CURRENT, {})
+        if p not in values or n not in values:
+            return None
+        return sample_time, float(values[p]) * 1e6, float(values[n]) * 1e6
 
 
 def hv_current_graph(sens_name, stop_ramp=None):
@@ -736,16 +664,15 @@ def hv_current_graph(sens_name, stop_ramp=None):
     p_side_currents = []
     n_side_currents = []
     stopped = threading.Event()
-    results = queue.Queue(maxsize=1)
+    samples = []
     after_id = None
-    in_flight = False
 
     fig = Figure(figsize=(15, 5), dpi=100)
     ax = fig.add_subplot(111)
     fig.text(0.5, 0.93, f'{sens_name}_HV', ha='center', transform=fig.transFigure, fontsize=12, color='green')
     fig.subplots_adjust(right=0.85)
     ax.set_xlim(0, 30)
-    ax.set_xlabel('Time [s]')
+    ax.set_xlabel('Time relative to latest sample [s]')
     ax.set_ylabel('Current [µA]')
     ax.axhline(y=0, color='gray', linestyle='--')
     p_line, = ax.plot([], [], label='P-side Current')
@@ -761,14 +688,16 @@ def hv_current_graph(sens_name, stop_ramp=None):
     status_label = tk.Label(graph_wd, text="Reading current...")
     status_label.grid(row=1, column=0)
 
-    def update_graph(current_p, current_n):
+    def update_graph(last, current_p, current_n):
+        samples.append(last)
         p_side_currents.append(current_p)
         n_side_currents.append(current_n)
-        del p_side_currents[:-30]
-        del n_side_currents[:-30]
-
-        samples = range(len(p_side_currents))
-        last = samples[-1]
+        while samples[0] < last - 30:
+            samples.pop(0)
+            p_side_currents.pop(0)
+            n_side_currents.pop(0)
+        ax.set_xlim(last - 30, last)
+        ax.xaxis.set_major_formatter(lambda x, pos: f"{x - last:.0f}")
         p_line.set_data(samples, p_side_currents)
         n_line.set_data(samples, n_side_currents)
         p_label.set_position((last, current_p))
@@ -799,38 +728,17 @@ def hv_current_graph(sens_name, stop_ramp=None):
         if event.widget == graph_wd:
             stop_update()
 
-    def poll_result():
-        nonlocal after_id, in_flight
-        after_id = None
+    def refresh():
+        nonlocal after_id
         if stopped.is_set():
             return
-        try:
-            currents, error = results.get_nowait()
-        except queue.Empty:
-            after_id = root.after(50, poll_result)
-            return
-        in_flight = False
-        if error is None:
+        point = graph_currents(p_HVch_number, n_HVch_number)
+        if point is None:
+            status_label.configure(text="Current missing or stale", fg="red")
+        elif not samples or point[0] != samples[-1]:
             status_label.configure(text="")
-            update_graph(*currents)
-        else:
-            status_label.configure(text="SNMP read failed; retrying.", fg="red")
-        if not stopped.is_set():
-            after_id = root.after(1000, refresh)
-
-    def refresh():
-        nonlocal after_id, in_flight
-        after_id = None
-        if stopped.is_set() or in_flight:
-            return
-        in_flight = True
-        worker = threading.Thread(
-            target=read_graph_currents,
-            args=(p_HVch_number, n_HVch_number, results, stopped),
-            daemon=True,
-        )
-        worker.start()
-        after_id = root.after(50, poll_result)
+            update_graph(*point)
+        after_id = root.after(250, refresh)
 
     graph_wd.protocol("WM_DELETE_WINDOW", close_graph)
     graph_wd.bind("<Destroy>", on_destroy, add="+")
@@ -849,12 +757,44 @@ def hv_current_graph(sens_name, stop_ramp=None):
 RAMP_COMPLETION_DELAY_MS = 5000
 
 
-def show_ramp_completion(graph_window, message):
+# Track the actual OK buttons, not just the last ramp result per sensor.
+# A previous graph may still be open when another ramp starts.
+plot_buttons = {}
+
+
+def register_plot_ok(sensor, outcome, parent, dismiss, **layout):
+    button = ttk.Button(parent, text="OK", command=dismiss)
+    button.pack(**layout)
+    plot_buttons[button] = dict(module=str(sensor), result=outcome)
+    button.bind("<Destroy>", lambda event: plot_buttons.pop(button, None), add="+")
+
+
+def plot_command(args, apply):
+    if len(args) != 3 or args[1] != "close":
+        raise ValueError("Expected plot close all or plot close MODULE")
+    module = args[2]
+    if module != "all" and module not in marked_sensors:
+        raise ValueError(f"Unknown module in window {control_window}: {module}")
+    targets = [(button, info) for button, info in plot_buttons.items()
+               if module == "all" or info["module"] == module]
+    response = dict(window=control_window, targets=[info for _, info in targets],
+                    active_ramps=[m for m in active_ramps if module in ("all", m)])
+    if not apply:
+        return dict(state="preview", **response)
+    for button, _ in targets:
+        button.invoke()
+    closed = sum(button not in plot_buttons for button, _ in targets)
+    if closed != len(targets):
+        return dict(error="Some plot dialogs remain open", closed=closed, **response)
+    return dict(state="closed" if closed else "nothing_to_close", closed=closed, **response)
+
+
+def show_ramp_completion(sensor, graph_window, message):
     if graph_window is None or not graph_window.winfo_exists():
         return
     controls = graph_window.nametowidget("controls")
     ttk.Label(controls, text=message).pack(side="left", padx=6)
-    ttk.Button(controls, text="OK", command=graph_window.destroy).pack(side="left")
+    register_plot_ok(sensor, "completed", controls, graph_window.destroy, side="left")
 
 
 def show_ramp_result(sensor, message, close_graph):
@@ -871,7 +811,7 @@ def show_ramp_result(sensor, message, close_graph):
         dialog.destroy()
 
     tk.Label(dialog, text=message, font=20, bg="deep sky blue").pack(anchor="center", expand=True)
-    ttk.Button(dialog, text="OK", command=dismiss).pack()
+    register_plot_ok(sensor, "interrupted", dialog, dismiss)
     dialog.protocol("WM_DELETE_WINDOW", dismiss)
 
 
@@ -939,7 +879,7 @@ def start_ramp(sensor, direction, time_int, voltage_int, vol_from, vol_to):
         elif voltage == target:
             del active_ramps[sensor]
             ramp_results[sensor] = "writes complete"
-            root.after(RAMP_COMPLETION_DELAY_MS, lambda: show_ramp_completion(graph, f"{direction} is complete!"))
+            root.after(RAMP_COMPLETION_DELAY_MS, lambda: show_ramp_completion(sensor, graph, f"{direction} is complete!"))
         else:
             delay = max(0, interval - (time.monotonic() - started))
             next_step_id = root.after(math.ceil(delay * 1000), begin_step)
@@ -1081,7 +1021,7 @@ def ramp_marked_sensors(direction):
     # Check all selected channels before launching the first ramp.
     starts = {}
     with snmp_data_lock:
-        setpoints = all_snmp_walk_status["outputVoltage"].copy()
+        setpoints = last_sample.get("outputVoltage", {}) if cache.fresh(sample_time) else {}
     for sensor in sensors:
         if sensor in active_ramps:
             messagebox.showwarning(direction, f"{sensor}: ramp already in progress.", parent=root)
@@ -1228,9 +1168,8 @@ def sensor_display(row, sens_name, oid):
     current_text = gui_value(row,sens_name,oid)
     try:
         float_current_text = float(current_text)
-    except:
-        float_current_text = 0.0
-        print("error")
+    except ValueError:
+        return "--", "orange"
     if row == 6 or row ==7:
         if abs(float_current_text) !=0 and oid == 'outputMeasurementSenseVoltage':
             if sens_name in active_ramps:
@@ -1242,7 +1181,10 @@ def sensor_display(row, sens_name, oid):
         else:
             bg_onoff = 'gray90'
     elif oid == 'outputMeasurementTerminalVoltage':
-        if float_current_text > float(gui_value(row,sens_name,'outputSupervisionMaxTerminalVoltage'))-0.1 and abs(float_current_text) > 0.1:
+        limit = gui_value(row, sens_name, cache.LIMIT)
+        if limit == "--":
+            return current_text, "orange"
+        if float_current_text > float(limit)-0.1 and abs(float_current_text) > 0.1:
             bg_onoff = 'yellow'
         else:
             bg_onoff = 'gray90'
@@ -1331,9 +1273,30 @@ def update_all_widgets():
     root.after(update_time*1000, update_all_widgets)
 
 def process_changed_widgets():
+    global display_sample, all_snmp_walk_status
     with snmp_data_lock:
-        local_changed = set(changed_keys)
-        changed_keys.clear()
+        valid = cache.fresh(sample_time)
+        stamp = (sample_time, valid)
+        data = last_sample if valid else {}
+        info = sample_info
+    local_changed = set()
+    if stamp != display_sample:
+        display_sample = stamp
+        for oid in object_list:
+            old, new = all_snmp_walk_status.get(oid, {}), data.get(oid, {})
+            for ch in old.keys() | new.keys():
+                if old.get(ch) != new.get(ch):
+                    local_changed.add((oid, ch))
+                    if oid == cache.LIMIT:
+                        local_changed.add(("outputMeasurementTerminalVoltage", ch))
+        all_snmp_walk_status = data
+        issues = list(dict.fromkeys([*info.get("errors", {}), *info.get("missing", {})]))
+        if not valid:
+            sample_label.config(text="SNMP: stale" if info else "SNMP: waiting", fg="red")
+        else:
+            clock = time.strftime("%H:%M:%S", time.localtime(info["timestamp"]))
+            sample_label.config(text="SNMP " + clock + ("  incomplete" if issues else ""),
+                                fg="red" if issues else "darkgreen")
 
     for oid, ch_number in local_changed:
         # text widgets
@@ -2057,7 +2020,9 @@ lv_result = None
 def remote_status():
     with snmp_data_lock:
         age = round(time.monotonic() - sample_time, 1) if sample_time else None
-        readings = {ch: {oid: values.get(ch) for oid, values in last_sample.items()
+        valid = cache.fresh(sample_time)
+        info = sample_info
+        readings = {ch: {oid: last_sample.get(oid, {}).get(ch) if valid else None for oid in object_list
                          if oid != "outputUserConfig"}
                     for ch, name in number_to_name.items() if name.split("_")[0] in marked_sensors}
     return dict(window=control_window, modules=list(marked_sensors),
@@ -2065,7 +2030,13 @@ def remote_status():
                 lv=[s + side for (s, side), mark in marked_lv_sides.items() if mark.get()],
                 pending=remote_pending, last_request=remote_result,
                 ramps=list(active_ramps), ramp_results=ramp_results,
+                plots_ready=list(plot_buttons.values()),
                 lv_busy=lv_busy, lv_result=lv_result, sample_age_s=age,
+                sample_fresh=valid, sample_ok=valid and not info.get("errors") and not info.get("missing"),
+                sample_time_unix=info.get("timestamp"), sample_duration_s=info.get("duration"),
+                sample_reader=info.get("reader"),
+                sample_pid=info.get("pid"), sample_errors=info.get("errors", {}),
+                sample_missing=info.get("missing", {}),
                 channels={number_to_name[ch]: dict(channel=ch, **values) for ch, values in readings.items()})
 
 
@@ -2109,7 +2080,7 @@ def control_plan(words):
     target = float(DEFAULT_HV_RAMP_UP_TARGET) if up else 0.0
     starts = {}
     with snmp_data_lock:
-        if not sample_time or time.monotonic() - sample_time > 10:
+        if not cache.fresh(sample_time):
             raise ValueError("No recent SNMP sample")
         for sensor, sides in targets:
             values = []
@@ -2137,6 +2108,8 @@ def dispatch_control(words):
         raise ValueError("Invalid mode")
     if args == ["status"]:
         return remote_status()
+    if args[:1] == ["plot"]:
+        return plot_command(args, apply=mode == "apply")
     if args[:1] == ["checks"]:
         return checkbox_command(args[1:], apply=mode == "apply")
     plan = control_plan(args)
@@ -2202,7 +2175,6 @@ if __name__ == "__main__":
     time_label.pack(padx=20)
     update_time_fun()
 
-    snmp_walk_all()
 
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
@@ -2247,7 +2219,6 @@ if __name__ == "__main__":
     worker = threading.Thread(target=snmp_walk_all_worker, daemon=True)
     worker.start()
 
-    process_changed_widgets()
     #update_all_widgets()
 
     canvas.configure(scrollregion=(0, 0, f"{window_width}", 1600))
@@ -2255,6 +2226,9 @@ if __name__ == "__main__":
 
     selection = ttk.Frame(root)
     selection.pack(side=tk.BOTTOM, anchor=tk.E, padx=8, pady=3)
+    sample_label = tk.Label(selection)
+    sample_label.pack(side=tk.LEFT, padx=8)
+    process_changed_widgets()
     ttk.Label(selection, text=f"checkbox ({control_window})  表示中のモジュールのみ").pack(side=tk.LEFT, padx=5)
     for action, label in (("check", "Default CSVと照合"), ("load", "Default CSVを反映"),
                           ("save", "名前を付けて保存…")):

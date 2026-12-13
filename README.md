@@ -97,3 +97,43 @@ CLI の例（分割版2）。--apply を省略すると反映・保存はプレ�
 ./sts_voltage_ctl.py -w 2 --apply checks load
 ```
 照合結果の matches は一致の有無、differences は項目別の差分。反映後の differences には変更した項目が入る。
+
+### SNMP 読み取りの共有
+
+同一ホスト・ユーザー・電源 IP の GUI で読み取り担当を 1 つにする。
+読み取りには Net-SNMP の `snmpbulkwalk -Cr20`（SNMP v2c）を使う。
+各項目を最大 20 件ずつ取得する。チャンネル間や項目間で測定時刻は異なり得る。
+切り替え後は両窓の status で sample_reader が `snmpbulkwalk -Cr20` であることを確認する。
+担当は /run/user/<uid>/sts-readings-<IP>.lock を flock し、全項目を順に取得して
+同じ場所の .json を一括置換する。取得後 1 秒待って繰り返す。
+担当終了時は残った GUI が引き継ぐ。書き込みの排他や自動停止の機能は増えない。
+導入時は操作・Ramp の終了後、旧 GUI を全て再起動する。両窓の status で
+sample_pid が一致し、sample_time_unix が更新されること、チェック状態を確認する。
+
+- status と HV グラフは追加の SNMP 通信を行わない。電流は status では A、グラフでは µA。
+  グラフは最新の有効な点を 0 秒とし、同じ取得結果を重ねて描かない。
+- sample_time_unix は一連の取得の開始時刻。各項目の実測時刻にはずれがある。
+  sample_duration_s は取得所要秒数。sample_age_s は開始からの経過秒数。
+  10 秒超または未取得の場合は sample_fresh が false になり、測定値は null になる。
+- sample_ok は新しく電源全体の取得に欠損・エラーがない場合に true。
+  電源状態の良否は別途確認する。sample_errors は項目別の失敗理由、
+  sample_missing は項目別の欠測チャンネル。未使用の 000 と HV の
+  outputUserConfig・outputSupervisionMaxTerminalVoltage は欠測集計から除外する。
+  欠測は前回値で補わない。channels の outputStatus は BITS の文字列。
+- 通信なしで確認するには python3 -B check_voltage_cache.py と
+  python3 -B check_voltage_ctl.py（引数なし、1、2）を実行する。
+
+### Ramp 後の Plot を閉じる
+
+```bash
+./sts_voltage_ctl.py -w 1 plot close all
+./sts_voltage_ctl.py -w 1 --apply plot close all
+./sts_voltage_ctl.py -w 2 --apply plot close 207
+```
+
+最初の例は対象確認のみ。status の plots_ready には OK が出た完了・中断画面が並ぶ。
+--apply で同じ OK ボタンを実行し、中断時は関連する通知も閉じる。
+all は指定窓内の全対象に適用し、チェック状態は問わない。同じモジュールの過去の
+結果が複数残っていればすべて閉じる。Ramp 中のグラフ、完了直後の OK 表示待ち、
+単独の電流グラフ、エラー画面は残る。closed は処理した OK の数。対象がなければ
+state は nothing_to_close。電源操作や Ramp 停止は行わない。
