@@ -27,7 +27,7 @@ if len(sys.argv) > 1:
     try:
         iwin = int(sys.argv[1])
     except:
-        print(f'{sys.argv[0]} [0/1]')
+        print(f'{sys.argv[0]} [1/2]')
         exit(1)
 
 if iwin == 1:
@@ -226,9 +226,10 @@ def snmp_walk_all():
     root.after(update_time*1000, snmp_walk_all)
 
 def snmp_walk_all_worker():
-    global changed_keys, snmp_thread_running
+    global changed_keys, snmp_thread_running, sample_time, last_sample
 
     while snmp_thread_running:
+        started = time.monotonic()
         local_changed = set()
         new_status = {obj: {} for obj in object_list}
 
@@ -268,6 +269,8 @@ def snmp_walk_all_worker():
                         all_snmp_walk_status[obj][ch_number] = new_value
                         local_changed.add((obj, ch_number))
 
+            last_sample = new_status
+            sample_time = started
             changed_keys |= local_changed
 
         time.sleep(update_time)
@@ -862,6 +865,7 @@ def start_ramp(sensor, direction, time_int, voltage_int, vol_from, vol_to):
 
     def finish_interruption():
         del active_ramps[sensor]
+        ramp_results[sensor] = "interrupted"
         show_ramp_result(sensor, f"{direction} successfully interrupted", close_graph)
 
     def interrupt():
@@ -881,6 +885,7 @@ def start_ramp(sensor, direction, time_int, voltage_int, vol_from, vol_to):
             return
         if error is not None:
             del active_ramps[sensor]
+            ramp_results[sensor] = error
             stop_window = ramp_stop_windows.pop(sensor, None)
             if stop_window is not None:
                 stop_window.destroy()
@@ -889,6 +894,7 @@ def start_ramp(sensor, direction, time_int, voltage_int, vol_from, vol_to):
             finish_interruption()
         elif voltage == target:
             del active_ramps[sensor]
+            ramp_results[sensor] = "writes complete"
             root.after(RAMP_COMPLETION_DELAY_MS, lambda: show_ramp_completion(graph, f"{direction} is complete!"))
         else:
             delay = max(0, interval - (time.monotonic() - started))
@@ -913,6 +919,7 @@ def start_ramp(sensor, direction, time_int, voltage_int, vol_from, vol_to):
 
     graph = hv_current_graph(sensor, stop_ramp=stop_from_plot)
     hv_target_text(sensor).set(f"({str(vol_to).strip()} V)")
+    ramp_results.pop(sensor, None)
     active_ramps[sensor] = interrupt
     begin_step()
     return True
@@ -948,8 +955,10 @@ def confirm_marked_operation(title, warning):
     return confirmed
 
 
-def switch_marked_lv(enabled):
-    selected = [key for key, mark in marked_lv_sides.items() if mark.get()]
+def switch_marked_lv(enabled, confirmed_targets=None):
+    global lv_busy, lv_result
+    selected = confirmed_targets if confirmed_targets is not None else [
+        key for key, mark in marked_lv_sides.items() if mark.get()]
     if not selected:
         messagebox.showinfo("LV", "Mark at least one P or N side first.", parent=root)
         return
@@ -968,8 +977,12 @@ def switch_marked_lv(enabled):
     sides = ", ".join(f"{sensor} {side}" for sensor, side in selected)
     warning = (f"Switch both 1.8V and 1.2V {action} for the following sides?\n"
                f"{sides}\nAre you sure you want to proceed?")
-    if not confirm_marked_operation(f"Confirm marked LV {action}", warning):
+    if confirmed_targets is None and not confirm_marked_operation(f"Confirm marked LV {action}", warning):
         return
+    if lv_busy:
+        raise RuntimeError("LV busy")
+    lv_busy = True
+    lv_result = None
 
     results = queue.Queue(maxsize=1)
 
@@ -983,11 +996,14 @@ def switch_marked_lv(enabled):
         results.put(None)
 
     def poll():
+        global lv_busy, lv_result
         try:
             error = results.get_nowait()
         except queue.Empty:
             root.after(50, poll)
             return
+        lv_busy = False
+        lv_result = error or "writes complete"
         for button in marked_lv_buttons:
             button.state(["!disabled"])
         if error:
@@ -1985,6 +2001,144 @@ def place_window_near_mouse(window, dx=20, dy=20):
 
     window.geometry(f"+{x}+{y}")
 
+remote_pending = False
+remote_result = {}
+last_sample = {}
+sample_time = 0
+ramp_results = {}
+lv_busy = False
+lv_result = None
+
+
+def remote_status():
+    with snmp_data_lock:
+        age = round(time.monotonic() - sample_time, 1) if sample_time else None
+        readings = {ch: {oid: values.get(ch) for oid, values in last_sample.items()
+                         if oid != "outputUserConfig"}
+                    for ch, name in number_to_name.items() if name.split("_")[0] in marked_sensors}
+    return dict(window=control_window, modules=list(marked_sensors),
+                hv=[s for s, mark in marked_sensors.items() if mark.get()],
+                lv=[s + side for (s, side), mark in marked_lv_sides.items() if mark.get()],
+                pending=remote_pending, last_request=remote_result,
+                ramps=list(active_ramps), ramp_results=ramp_results,
+                lv_busy=lv_busy, lv_result=lv_result, sample_age_s=age,
+                channels={number_to_name[ch]: dict(channel=ch, **values) for ch, values in readings.items()})
+
+
+def control_plan(words):
+    if len(words) not in (3, 4):
+        raise ValueError("Expected hv/lv ACTION all or hv ACTION MODULE or lv ACTION MODULE P/N/PN")
+    kind, action, module = words[:3]
+    if kind not in ("hv", "lv"):
+        raise ValueError("Expected hv or lv")
+    if module == "all" and len(words) == 3:
+        if kind == "hv":
+            targets = [(s, "PN") for s, mark in marked_sensors.items() if mark.get()]
+        else:
+            targets = [key for key, mark in marked_lv_sides.items() if mark.get()]
+    elif kind == "hv" and module in marked_sensors and len(words) == 3:
+        targets = [(module, "PN")]
+    elif kind == "lv" and module in marked_sensors and len(words) == 4 and words[3] in ("p", "n", "pn"):
+        sides = words[3].upper()
+        targets = [(module, side) for side in sides]
+    else:
+        raise ValueError("Invalid module, window or side")
+    if not targets:
+        raise ValueError("No checked targets")
+    if kind == "hv" and action == "stop":
+        selected = [s for s, _ in targets]
+        cancel = (remote_pending and remote_result["operation"].startswith("hv")
+                  and any(s in selected for s in remote_result["starts"]))
+        return dict(operation="stop", targets=[s for s in selected if s in active_ramps],
+                    cancel_pending=cancel)
+    if lv_busy or any(s in active_ramps for s, _ in targets):
+        raise ValueError("Operation in progress")
+    if kind == "lv":
+        if action not in ("on", "off"):
+            raise ValueError("Expected on/off")
+        channels = [name_to_number[f"{s}_{side}{rail}"] for s, side in targets
+                    for rail in ("2.5", "2.3")]
+        return dict(operation="lv " + action, targets=targets, channels=channels)
+    if action not in ("on", "off", "up", "down"):
+        raise ValueError("Expected up/down/on/off/stop")
+    up = action in ("up", "on")
+    target = float(DEFAULT_HV_RAMP_UP_TARGET) if up else 0.0
+    starts = {}
+    with snmp_data_lock:
+        if not sample_time or time.monotonic() - sample_time > 10:
+            raise ValueError("No recent SNMP sample")
+        for sensor, sides in targets:
+            values = []
+            for side in sides:
+                ch = name_to_number[f"{sensor}_{side}_HV"]
+                v = float(last_sample["outputVoltage"][ch])
+                switch = last_sample["outputSwitch"][ch]
+                if not math.isfinite(v) or v < 0 or (up and v > target):
+                    raise ValueError(f"{ch}: check HV setpoint")
+                if switch != ("1" if v else "0"):
+                    raise ValueError(f"{ch}: check switch and setpoint in GUI")
+                values.append(v)
+            if len(set(values)) != 1:
+                raise ValueError(f"{sensor}: unequal P/N setpoints")
+            if values[0] != target:
+                starts[sensor] = values[0]
+    return dict(operation="hv up" if up else "hv down", targets=targets, starts=starts,
+                target_V=target, step_V=5 if up else 10, interval_s=15 if up else 10)
+
+
+def dispatch_control(words):
+    global remote_pending, remote_result
+    mode, *args = [word.lower() for word in words]
+    if mode not in ("preview", "apply"):
+        raise ValueError("Invalid mode")
+    if args == ["status"]:
+        return remote_status()
+    plan = control_plan(args)
+    if mode == "preview":
+        return dict(state="preview", **plan)
+    if plan["operation"] == "stop":
+        if plan["cancel_pending"]:
+            remote_result["stop_requested"] = True
+        for sensor in plan["targets"]:
+            stop_task(sensor)
+        return dict(state="stop_requested", **plan)
+    if remote_pending or root.grab_current() is not None:
+        raise ValueError("Dialog or request pending")
+    if plan.get("starts") == {}:
+        return dict(state="already_at_target", **plan)
+    remote_pending = True
+    remote_result = dict(state="queued", **plan)
+
+    def run():
+        global remote_pending
+        try:
+            if remote_result.get("stop_requested"):
+                remote_result["state"] = "cancelled"
+                return
+            if control_plan(args) != plan:
+                raise ValueError("Selection or setpoint changed. Request again.")
+            if args[0] == "lv":
+                switch_marked_lv(args[1] == "on", plan["targets"])
+            else:
+                for sensor, sides in plan["targets"]:
+                    if sensor in plan["starts"]:
+                        if not start_ramp(sensor, "RampUp" if plan["target_V"] else "RampDown",
+                                          plan["interval_s"], plan["step_V"], plan["starts"][sensor],
+                                          plan["target_V"]):
+                            raise RuntimeError(f"{sensor}: failed to start")
+            remote_result["state"] = "dispatched"
+        except Exception as exc:
+            remote_result.update(state="error", error=str(exc))
+        finally:
+            remote_pending = False
+
+    root.after_idle(run)
+    return remote_result
+
+
+control_window = str(iwin) if iwin in (1, 2) else "full"
+
+
 if __name__ == "__main__":
     '''root = tk.Tk()
     root.title("STS_Voltage_Manager")
@@ -2097,6 +2251,12 @@ if __name__ == "__main__":
     root.bind("<Button-4>", on_mousewheel, add="+")
     root.bind("<Button-5>", on_mousewheel, add="+")
     root.bind("<MouseWheel>", on_mousewheel, add="+")
+
+    import sts_voltage_ctl
+    try:
+        sts_voltage_ctl.listen(root, control_window, dispatch_control)
+    except OSError as exc:
+        messagebox.showwarning("External control unavailable", str(exc), parent=root)
 
     root.mainloop()
 
