@@ -81,3 +81,19 @@ HV は常に P/N 同時。on/up は 75 V まで 5 V 刻み、15 秒間隔。off/
 JSON 応答の queued は実行待ち。旧 GUI から awaiting_GUI が返ったら確認待ちなので再送しない。status の last_request、ramps、ramp_results、lv_busy、lv_result、sample_age_s と channels（電流は A）で追跡する。dispatched は処理開始、writes complete は書き込み完了。実測値と異常は別途確認する。通信失敗時も再送前に状態を確認する。HV 安定時の絶対電流が 15 µA 超なら警告、20 µA 超なら Ramp 停止と警告を行う。これは運用者の監視が必要。LV 異常時は再投入しない。
 
 オフライン試験は python3 -B check_voltage_ctl.py を引数なし、1、2 で実行。テスト専用ソケットと模擬書き込みを使用。
+
+## チェック状態の照合・反映・保存
+
+電圧管理 GUI を更新後に再起動する。下部の「checkbox」欄は表示中のモジュールだけが対象。全体版では10台、分割版では窓1が6台、窓2が4台。HV は P/N 共通、P と N は各側の LV。いずれの機能も電源への書き込みは行わない。チェックの変更は次の All 操作（HV stop を含む）の対象に影響する。
+
+- 「Default CSVと照合」は毎回 checkbox_defaults.csv を読み直し、一致または差分（現在 → CSV、1 はチェックあり）を表示する。
+- 「Default CSVを反映」は同ファイルを読み直してチェックを変更する。未チェックへの変更も含む。ファイル欠損、表示モジュールの行不足、重複、形式エラー、電源操作中の場合は反映しない。
+- 「名前を付けて保存…」は未チェックも含め sensor,HV,P,N 形式で保存する。分割版の保存内容には別窓の行を含めない。共通の checkbox_defaults.csv を更新する場合は全体版で保存し、上書き確認を行う。
+
+CLI の例（分割版2）。--apply を省略すると反映・保存はプレビューとなる。保存先は CLI 実行側のパスで、既存ファイルには上書きしない。
+```bash
+./sts_voltage_ctl.py -w 2 checks check
+./sts_voltage_ctl.py -w 2 --apply checks save "before load 2.csv"
+./sts_voltage_ctl.py -w 2 --apply checks load
+```
+照合結果の matches は一致の有無、differences は項目別の差分。反映後の differences には変更した項目が入る。

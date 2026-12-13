@@ -12,7 +12,8 @@ from datetime import datetime
 import sys
 
 import tkinter as tk
-from tkinter import simpledialog, messagebox
+from tkinter import simpledialog, messagebox, filedialog
+import checkbox_csv
 from tkinter import font
 import tkinter.ttk as ttk
 
@@ -39,8 +40,8 @@ elif iwin == 2:
 else:
     display_nrow = 6
     display_ncol = 2
-window_width = 1550
-window_height =800
+window_width = 1560
+window_height = 810
 
 file_name = "./Vch_name.txt"
 
@@ -130,30 +131,73 @@ marked_lv_buttons = []
 hv_target_labels = {}
 
 
-def load_default_marks(path):
-    """Read the startup selection; missing sensors and missing files default to off."""
-    fields = ["sensor", "HV", "P", "N"]
-    marked = set()
-    seen = set()
+marks_path = Path(__file__).resolve().with_name("checkbox_defaults.csv")
+
+
+def checkbox_vars(sensor):
+    return {"HV": marked_sensors[sensor],
+            "P": marked_lv_sides[sensor, "P"], "N": marked_lv_sides[sensor, "N"]}
+
+
+def checkbox_snapshot():
+    return {s: {field: int(var.get()) for field, var in checkbox_vars(s).items()}
+            for s in marked_sensors}
+
+
+def checkbox_command(args, apply=False):
+    snapshot = checkbox_snapshot()
+    if args == ["snapshot"]:
+        return dict(window=control_window, snapshot=snapshot)
+    if args not in (["check"], ["load"]):
+        raise ValueError("Expected checks check/load/save")
+    defaults = checkbox_csv.read_marks(marks_path, required=snapshot)
+    differences = []
+    for sensor, values in snapshot.items():
+        for field, value in values.items():
+            expected = int((sensor, field) in defaults)
+            if value != expected:
+                differences.append(dict(sensor=sensor, field=field, current=value, csv=expected))
+    state = "compared"
+    if args == ["load"]:
+        state = "preview"
+        if apply:
+            if active_ramps or lv_busy or remote_pending:
+                raise ValueError("Voltage operation pending or active. Checkboxes unchanged.")
+            for diff in differences:
+                checkbox_vars(diff["sensor"])[diff["field"]].set(diff["csv"])
+            state = "loaded"
+    return dict(window=control_window, modules=list(snapshot), state=state,
+                matches=not differences or state == "loaded", differences=differences)
+
+
+def checkbox_dialog(action):
+    title = "checkbox"
     try:
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            rows = csv.reader(stream, strict=True)
-            if next(rows, None) != fields:
-                raise ValueError("Expected CSV header: sensor,HV,P,N")
-            for row in rows:
-                if not row:
-                    continue
-                row = [value.strip() for value in row]
-                if len(row) != 4 or not row[0] or any(v not in ("0", "1") for v in row[1:]):
-                    raise ValueError(f"Line {rows.line_num}: expected a sensor and three 0/1 values.")
-                sensor = row[0]
-                if sensor in seen:
-                    raise ValueError(f"Line {rows.line_num}: duplicate sensor {sensor}.")
-                seen.add(sensor)
-                marked.update((sensor, field) for field, value in zip(fields[1:], row[1:]) if value == "1")
-    except FileNotFoundError:
-        return set()
-    return marked
+        if action == "save":
+            name = filedialog.asksaveasfilename(
+                parent=root, title=f"表示中のモジュールを保存 ({control_window})",
+                initialdir=str(marks_path.parent), defaultextension=".csv",
+                filetypes=[("CSV", "*.csv"), ("All files", "*")], confirmoverwrite=True)
+            if not name:
+                return
+            path = Path(name)
+            if control_window != "full" and path.resolve() == marks_path.resolve():
+                raise ValueError("分割画面から共通のDefault設定は上書きできません。別名で保存してください。")
+            checkbox_csv.save(path, checkbox_snapshot(), overwrite=True)
+            messagebox.showinfo(title, f"保存しました。\n{path}", parent=root)
+            return
+        result = checkbox_command([action], apply=True)
+        lines = [f"{d['sensor']} {d['field']}  {d['current']} → {d['csv']}"
+                 for d in result["differences"]]
+        if not lines:
+            text = "表示中の全項目が checkbox_defaults.csv と一致しています。"
+        elif action == "load":
+            text = "チェックを反映しました（変更前 → 変更後）。電源操作はありません。"
+        else:
+            text = "checkbox_defaults.csv との差分（現在 → CSV）"
+        messagebox.showinfo(title, "\n".join([text, *lines]), parent=root)
+    except (OSError, ValueError, csv.Error) as exc:
+        messagebox.showerror(title, str(exc), parent=root)
 
 
 def hv_target_text(sensor):
@@ -2093,6 +2137,8 @@ def dispatch_control(words):
         raise ValueError("Invalid mode")
     if args == ["status"]:
         return remote_status()
+    if args[:1] == ["checks"]:
+        return checkbox_command(args[1:], apply=mode == "apply")
     plan = control_plan(args)
     if mode == "preview":
         return dict(state="preview", **plan)
@@ -2189,9 +2235,10 @@ if __name__ == "__main__":
 
     scrollbar = tk.Scrollbar(canvas, orient=tk.VERTICAL, command=canvas.yview)
 
-    marks_path = Path(__file__).resolve().with_name("checkbox_defaults.csv")
     try:
-        default_marks = load_default_marks(marks_path)
+        default_marks = checkbox_csv.read_marks(marks_path)
+    except FileNotFoundError:
+        default_marks = set()
     except (OSError, ValueError, csv.Error) as exc:
         messagebox.showwarning("Checkbox defaults", f"{marks_path.name}: {exc}\nStarting with all boxes unchecked.", parent=root)
 
@@ -2205,6 +2252,14 @@ if __name__ == "__main__":
 
     canvas.configure(scrollregion=(0, 0, f"{window_width}", 1600))
     canvas.configure(yscrollcommand=scrollbar.set)
+
+    selection = ttk.Frame(root)
+    selection.pack(side=tk.BOTTOM, anchor=tk.E, padx=8, pady=3)
+    ttk.Label(selection, text=f"checkbox ({control_window})  表示中のモジュールのみ").pack(side=tk.LEFT, padx=5)
+    for action, label in (("check", "Default CSVと照合"), ("load", "Default CSVを反映"),
+                          ("save", "名前を付けて保存…")):
+        ttk.Button(selection, text=label, command=lambda a=action: checkbox_dialog(a)).pack(
+            side=tk.LEFT, padx=5)
 
     marked_controls = ttk.Frame(root)
     marked_controls.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=5)

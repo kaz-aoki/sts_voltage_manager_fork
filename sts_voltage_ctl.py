@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Local Linux client and Tk event-loop transport for the STS manager."""
 import argparse
+import checkbox_csv
 import fcntl
 import json
 import os
@@ -73,11 +74,26 @@ def main():
     parser = argparse.ArgumentParser(description="Preview by default. --apply executes without Yes/No on updated GUI.")
     parser.add_argument("-w", "--window", choices=["full", "1", "2"], default="full")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("command", nargs="+", help="status | hv up/down/stop all | hv on/off MODULE | lv on/off all or MODULE P/N/PN")
+    parser.add_argument("command", nargs="+", help="status | checks check/load | checks save FILE | hv up/down/stop all | hv on/off MODULE | lv on/off all or MODULE P/N/PN")
     args = parser.parse_args()
     words = ["apply" if args.apply else "preview"] + args.command
     try:
-        result = request(args.window, words)
+        if [w.lower() for w in args.command[:2]] == ["checks", "save"]:
+            if len(args.command) != 3:
+                parser.error("checks save FILE")
+            path = Path(args.command[2]).expanduser().absolute()
+            result = request(args.window, ["preview", "checks", "snapshot"])
+            if "error" not in result:
+                result.update(path=str(path), state="preview")
+                if args.apply:
+                    try:
+                        checkbox_csv.save(path, result["snapshot"])
+                    except OSError as exc:
+                        result = {"error": str(exc)}
+                    else:
+                        result["state"] = "saved"
+        else:
+            result = request(args.window, words)
     except (OSError, ValueError) as exc:
         result = {"error": str(exc), "window": args.window,
                   "hint": "Check GUI and status before retrying. Delivery unknown."}

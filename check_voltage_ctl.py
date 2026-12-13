@@ -3,7 +3,8 @@ import tempfile
 import time
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from pathlib import Path
 import sts_voltage_ctl as ctl
 import sts_voltage_manager_scl as g
 
@@ -40,6 +41,50 @@ def check():
             wait(future.done)
             return future.result()
 
+        original = g.checkbox_snapshot()
+        g.marks_path = Path(tmp) / "checkbox_defaults.csv"
+        assert "error" in call("apply checks load")
+        defaults = {m: {"HV": 0, "P": 1, "N": 0} for m in sensors}
+        g.checkbox_csv.save(g.marks_path, defaults)
+        check = call("preview checks check")
+        assert not check["matches"] and len(check["differences"]) == 3 * len(sensors)
+        assert call("preview checks load")["state"] == "preview"
+        assert g.checkbox_snapshot() == original
+        g.lv_busy = True
+        assert "error" in call("apply checks load")
+        g.lv_busy = False
+        assert call("apply checks load")["matches"]
+        assert call("preview checks check")["differences"] == []
+        assert call("preview checks snapshot")["snapshot"] == defaults
+        assert call("preview lv on all")["targets"] == [[m, "P"] for m in sensors]
+        out = Path(tmp) / "テスト selection.csv"
+        with patch.object(ctl.sys, "argv", ["ctl", "-w", g.control_window, "--apply",
+                                            "checks", "save", str(out)]), patch("builtins.print"):
+            for expected in [0, 1]:
+                future = pool.submit(ctl.main)
+                wait(future.done)
+                assert future.result() == expected
+        assert out.read_bytes() == g.marks_path.read_bytes()
+        for body in [f"{s},0,1,0", f"{s},1,0,0\n{s},0,1,1", f"{s},1,2,0"]:
+            g.marks_path.write_text("sensor,HV,P,N\n" + body + "\n")
+            assert "error" in call("apply checks load")
+            assert g.checkbox_snapshot() == defaults
+        g.checkbox_csv.save(g.marks_path, original, overwrite=True)
+        with patch.object(g, "messagebox") as dialogs, patch.object(g, "filedialog") as files:
+            g.checkbox_dialog("check")
+            assert g.checkbox_snapshot() == defaults
+            g.checkbox_dialog("load")
+            assert g.checkbox_snapshot() == original
+            files.asksaveasfilename.return_value = str(out)
+            g.checkbox_dialog("save")
+            assert out.read_bytes() == g.marks_path.read_bytes()
+            dialogs.showerror.assert_not_called()
+            if g.control_window != "full":
+                files.asksaveasfilename.return_value = str(g.marks_path)
+                g.checkbox_dialog("save")
+                dialogs.showerror.assert_called_once()
+        g.write_snmp_value.assert_not_called()
+        g.start_ramp.assert_not_called()
         assert call("preview status")["modules"] == sensors
         assert len(call("preview hv up all")["starts"]) == len(sensors)
         assert len(call("preview lv off all")["channels"]) == 2 * len(sensors)
